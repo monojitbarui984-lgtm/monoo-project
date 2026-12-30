@@ -1,0 +1,377 @@
+/*
+  ESP32 Robot Car
+  ---------------------------------------------------------------
+  Switch 1 ON  -> Obstacle avoiding mode
+  Switch 2 ON  -> Bluetooth control mode (Android app "Arduino Bluetooth Control")
+  Both OFF or both ON -> car stops (safe)
+
+  Red LEDs glow whenever the HC-SR04 sees an object closer than OBSTACLE_CM
+  (in both modes).
+
+  Hardware: ESP32 DevKit, HC-SR04, L298N motor driver (left 2 motors on channel A,
+  right 2 motors on channel B), SG90 servo, 4 red LEDs + 1k resistors, headlight,
+  buzzer, 2 switches.
+
+  Bluetooth: ESP32 classic Bluetooth (SPP). Pair "ESP32_Car" in phone Bluetooth
+  settings first, then choose it inside the app.
+*/
+
+#include "BluetoothSerial.h"
+#include <esp_system.h>
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error Bluetooth is not enabled. Select a classic ESP32 board (e.g. "ESP32 Dev Module").
+#endif
+
+BluetoothSerial SerialBT;
+
+// ===================== PIN SETTINGS (ESP32 GPIO) =====================
+// L298N motor driver (remove the ENA / ENB jumper caps on the module)
+#define IN1_PIN      27   // -> L298N IN1  (left motors)
+#define IN2_PIN      26   // -> L298N IN2  (left motors)
+#define IN3_PIN      25   // -> L298N IN3  (right motors)
+#define IN4_PIN      32   // -> L298N IN4  (right motors)
+#define ENA_PIN      13   // -> L298N ENA  (left speed, PWM)
+#define ENB_PIN      33   // -> L298N ENB  (right speed, PWM)
+
+const uint8_t PWM_PIN[2] = {ENA_PIN, ENB_PIN};   // index 0 = left, 1 = right
+
+#define TRIG_PIN     18   // HC-SR04 Trig
+#define ECHO_PIN     19   // HC-SR04 Echo (through voltage divider!)
+#define LED_PIN      23   // 4 red LEDs, each with its own 1k resistor, in parallel
+#define BUZZER_PIN    4   // Buzzer (+) -> GPIO4, (-) -> GND
+#define HEADLIGHT_PIN 14  // Headlight LED (+ resistor) -> GPIO14 -> GND
+#define SERVO_PIN     5   // SG90 servo signal (orange wire). Red -> 5V, Brown -> GND
+#define SW_AUTO_PIN  21   // Switch 1 -> other side to GND
+#define SW_BT_PIN    22   // Switch 2 -> other side to GND
+
+// ===================== TUNING =====================
+const int      OBSTACLE_CM = 25;    // object closer than this = obstacle
+const uint8_t  AUTO_SPEED  = 255;   // 0-255, MAX speed in obstacle-avoiding mode
+const bool ALLOW_SPEED_CONTROL = false; // false = Bluetooth mode always MAX speed
+                                        // true  = app speed buttons 0-9 work
+const uint16_t PAUSE_MS    = 300;   // stop before scanning (lets motor current drop)
+const uint16_t BACK_MS     = 400;   // reverse time
+const uint16_t TURN_MS     = 450;   // turn time (increase for bigger turn)
+const uint32_t PWM_FREQ    = 1000;  // motor PWM frequency (Hz)
+
+// Servo (SG90) that turns the ultrasonic sensor
+const int SERVO_CENTER   = 90;      // sensor looks straight ahead
+const int SERVO_RIGHT    = 10;      // angle that looks to the RIGHT (swap with LEFT if reversed)
+const int SERVO_LEFT     = 170;     // angle that looks to the LEFT (use 0/180 for the full sweep;
+                                    // ends are trimmed so the servo never stalls on its stops)
+const int SERVO_MIN_US   = 500;     // SG90 pulse range; if the servo buzzes at the
+const int SERVO_MAX_US   = 2400;    // ends, use 600 and 2300
+
+// ===================== STATE =====================
+enum Mode { MODE_OFF, MODE_AUTO, MODE_BT };
+Mode currentMode = MODE_OFF;
+
+enum AutoState { A_FORWARD, A_PAUSE, A_REVERSE, A_TURN };
+AutoState autoState = A_FORWARD;
+unsigned long autoTimer = 0;
+bool turnRight = false;
+uint16_t reverseMs = BACK_MS;
+
+uint8_t btSpeed = 255;   // Bluetooth mode speed
+char    lastMove = 'S';  // last movement command from phone
+
+bool hornActive = false;
+unsigned long hornStart = 0;
+
+bool objectNear = false;
+uint8_t nearHits = 0;
+unsigned long lastPing = 0;
+
+// ===================== PWM (works on ESP32 core 2.x and 3.x) =====================
+void pwmBegin() {
+  for (uint8_t i = 0; i < 2; i++) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcAttach(PWM_PIN[i], PWM_FREQ, 8);
+#else
+    ledcSetup(i, PWM_FREQ, 8);
+    ledcAttachPin(PWM_PIN[i], i);
+#endif
+  }
+}
+
+void pwmSet(uint8_t m, uint8_t duty) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(PWM_PIN[m], duty);
+#else
+  ledcWrite(m, duty);
+#endif
+}
+
+// ===================== SERVO (50 Hz PWM, no library needed) =====================
+void servoBegin() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(SERVO_PIN, 50, 14);
+#else
+  ledcSetup(4, 50, 14);
+  ledcAttachPin(SERVO_PIN, 4);
+#endif
+}
+
+void servoWrite(int angle) {
+  angle = constrain(angle, 0, 180);
+  uint32_t us   = map(angle, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+  uint32_t duty = us * 16384UL / 20000UL;           // 14-bit, 20 ms period
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(SERVO_PIN, duty);
+#else
+  ledcWrite(4, duty);
+#endif
+}
+
+// ===================== MOTOR DRIVER (L298N) =====================
+// dir: +1 forward, -1 backward, 0 stop.  side 0 = left (A), 1 = right (B)
+void setSide(uint8_t side, int8_t dir, uint8_t spd) {
+  uint8_t inA = side == 0 ? IN1_PIN : IN3_PIN;
+  uint8_t inB = side == 0 ? IN2_PIN : IN4_PIN;
+  digitalWrite(inA, dir > 0 ? HIGH : LOW);
+  digitalWrite(inB, dir < 0 ? HIGH : LOW);
+  pwmSet(side, dir ? spd : 0);
+}
+
+// Drive left motors and right motors independently
+void drive(int8_t leftDir, int8_t rightDir, uint8_t leftSpd, uint8_t rightSpd) {
+  setSide(0, leftDir,  leftSpd);
+  setSide(1, rightDir, rightSpd);
+}
+
+void stopMotors() { drive(0, 0, 0, 0); }
+
+// ===================== ULTRASONIC =====================
+long readDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long us = pulseIn(ECHO_PIN, HIGH, 15000);  // ~2.5 m max
+  if (us == 0) return 0;                              // no echo = nothing close
+  return (long)(us * 0.0343 / 2.0);
+}
+
+void updateSensor() {
+  if (millis() - lastPing < 60) return;
+  lastPing = millis();
+  long cm = readDistanceCm();
+  if (cm > 0 && cm <= OBSTACLE_CM) {
+    if (nearHits < 3) nearHits++;
+  } else {
+    nearHits = 0;
+  }
+  objectNear = (nearHits >= 2);       // 2 readings in a row = real object
+  digitalWrite(LED_PIN, objectNear ? HIGH : LOW);
+}
+
+// Average of 2 readings; "no echo" counts as far away (400 cm)
+long measureCm() {
+  long total = 0;
+  for (uint8_t i = 0; i < 2; i++) {
+    long cm = readDistanceCm();
+    total += (cm == 0) ? 400 : cm;
+    delay(30);
+  }
+  return total / 2;
+}
+
+// Car is stopped. Turn the sensor 0 -> 180 degrees, measure both sides,
+// then choose the turn direction (toward the side with more free space).
+void scanAndDecide() {
+  Serial.println("scan: start");
+  servoWrite(SERVO_RIGHT);
+  delay(450);
+  long rightCm = measureCm();
+
+  int step = (SERVO_LEFT > SERVO_RIGHT) ? 5 : -5;    // smooth 180 degree sweep
+  for (int a = SERVO_RIGHT; a != SERVO_LEFT; a += step) {
+    servoWrite(a);
+    delay(12);
+  }
+  servoWrite(SERVO_LEFT);
+  delay(300);
+  long leftCm = measureCm();
+
+  servoWrite(SERVO_CENTER);                          // look forward again
+
+  turnRight = (rightCm >= leftCm);
+  bool bothBlocked = (rightCm < OBSTACLE_CM && leftCm < OBSTACLE_CM);
+  reverseMs = bothBlocked ? BACK_MS * 2 : BACK_MS;   // dead end -> reverse more
+
+  nearHits = 0;                                      // forget old front reading
+  objectNear = false;
+  Serial.print("Scan  right: "); Serial.print(rightCm);
+  Serial.print(" cm  left: ");   Serial.print(leftCm);
+  Serial.println(turnRight ? " cm  -> turn RIGHT" : " cm  -> turn LEFT");
+}
+
+// ===================== OBSTACLE AVOIDING MODE =====================
+void autoEnter(AutoState s) {
+  static const char* names[] = {"FORWARD", "PAUSE", "REVERSE", "TURN"};
+  Serial.print("auto state: "); Serial.println(names[s]);
+  autoState = s;
+  autoTimer = millis();
+  switch (s) {
+    case A_FORWARD: drive(1, 1, AUTO_SPEED, AUTO_SPEED);   break;
+    case A_PAUSE:   stopMotors();                          break;
+    case A_REVERSE: drive(-1, -1, AUTO_SPEED, AUTO_SPEED); break;
+    case A_TURN:
+      // direction (turnRight) was chosen by scanAndDecide()
+      if (turnRight) drive(1, -1, AUTO_SPEED, AUTO_SPEED);
+      else           drive(-1, 1, AUTO_SPEED, AUTO_SPEED);
+      break;
+  }
+}
+
+void runAuto() {
+  unsigned long dt = millis() - autoTimer;
+  switch (autoState) {
+    case A_FORWARD: if (objectNear)      autoEnter(A_PAUSE);   break;
+    case A_PAUSE:
+      if (dt >= PAUSE_MS) { scanAndDecide(); autoEnter(A_REVERSE); }
+      break;
+    case A_REVERSE: if (dt >= reverseMs) autoEnter(A_TURN);    break;
+    case A_TURN:    if (dt >= TURN_MS)   autoEnter(A_FORWARD); break;
+  }
+}
+
+// ===================== BLUETOOTH MODE =====================
+void applyMove(char c) {
+  switch (c) {
+    case 'F': drive( 1,  1, btSpeed,     btSpeed);     break;  // forward
+    case 'B': drive(-1, -1, btSpeed,     btSpeed);     break;  // backward
+    case 'R': drive( 1, -1, btSpeed,     btSpeed);     break;  // spin right
+    case 'L': drive(-1,  1, btSpeed,     btSpeed);     break;  // spin left
+    case 'G': drive( 1,  1, btSpeed / 4, btSpeed);     break;  // forward left
+    case 'H': drive( 1,  1, btSpeed,     btSpeed / 4); break;  // forward right
+    case 'I': drive(-1, -1, btSpeed / 4, btSpeed);     break;  // backward left
+    case 'J': drive(-1, -1, btSpeed,     btSpeed / 4); break;  // backward right
+    default:  stopMotors();                            break;
+  }
+}
+
+void handleBluetooth(char c) {
+  static const uint8_t speedTable[10] = {0, 25, 50, 75, 100, 125, 150, 175, 200, 255};
+
+  switch (c) {
+    case 'F': case 'B': case 'R': case 'L':
+    case 'G': case 'H': case 'I': case 'J':
+      lastMove = c;
+      applyMove(c);
+      break;
+
+    case 'S': case 'D':
+      lastMove = 'S';
+      stopMotors();
+      break;
+
+    case 'X': digitalWrite(HEADLIGHT_PIN, HIGH); break;   // headlight ON
+    case 'x': digitalWrite(HEADLIGHT_PIN, LOW);  break;   // headlight OFF
+    case 'Y': hornActive = true; hornStart = millis(); break; // horn
+
+    case 'q':                       // full speed
+      btSpeed = 255;
+      applyMove(lastMove);
+      break;
+
+    default:
+      if (ALLOW_SPEED_CONTROL && c >= '0' && c <= '9') {   // speed 0-9
+        btSpeed = speedTable[c - '0'];
+        applyMove(lastMove);        // change speed while moving
+      }
+      break;
+  }
+}
+
+// Non-blocking horn: beep - short gap - longer beep
+void updateHorn() {
+  if (!hornActive) return;
+  unsigned long t = millis() - hornStart;
+  if (t < 200)       digitalWrite(BUZZER_PIN, HIGH);
+  else if (t < 280)  digitalWrite(BUZZER_PIN, LOW);
+  else if (t < 580)  digitalWrite(BUZZER_PIN, HIGH);
+  else { digitalWrite(BUZZER_PIN, LOW); hornActive = false; }
+}
+
+// ===================== MODE SWITCHES =====================
+Mode readMode() {
+  bool s1 = (digitalRead(SW_AUTO_PIN) == LOW);   // switch closed = ON
+  bool s2 = (digitalRead(SW_BT_PIN)   == LOW);
+  if (s1 && !s2) return MODE_AUTO;
+  if (s2 && !s1) return MODE_BT;
+  return MODE_OFF;                               // none or both -> stop
+}
+
+// ===================== SETUP / LOOP =====================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+  pinMode(IN3_PIN, OUTPUT);
+  pinMode(IN4_PIN, OUTPUT);
+  pwmBegin();
+  servoBegin();
+  servoWrite(SERVO_CENTER);
+  stopMotors();
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(HEADLIGHT_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(HEADLIGHT_PIN, LOW);
+  pinMode(SW_AUTO_PIN, INPUT_PULLUP);
+  pinMode(SW_BT_PIN, INPUT_PULLUP);
+
+  SerialBT.begin("ESP32_Car");
+  Serial.println("Ready. Bluetooth name: ESP32_Car");
+
+  // Why did the ESP32 (re)start? BROWNOUT = power dipped (servo/motor current).
+  esp_reset_reason_t rr = esp_reset_reason();
+  Serial.print("Reset reason: ");
+  switch (rr) {
+    case ESP_RST_POWERON:  Serial.println("power on");            break;
+    case ESP_RST_BROWNOUT: Serial.println("BROWNOUT (power dip)"); break;
+    case ESP_RST_PANIC:    Serial.println("PANIC (code crash)");   break;
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_WDT:      Serial.println("WATCHDOG (code hang)"); break;
+    default:               Serial.println("other");                break;
+  }
+}
+
+void loop() {
+  // 1) Which mode do the switches select?
+  Mode mode = readMode();
+  if (mode != currentMode) {
+    currentMode = mode;
+    stopMotors();
+    lastMove = 'S';
+    servoWrite(SERVO_CENTER);
+    if (mode == MODE_AUTO) autoEnter(A_FORWARD);
+    digitalWrite(HEADLIGHT_PIN, mode == MODE_AUTO ? HIGH : LOW);  // headlight on in auto mode
+    Serial.println(mode == MODE_AUTO ? "Mode: AUTO" :
+                   mode == MODE_BT   ? "Mode: BLUETOOTH" : "Mode: OFF");
+  }
+
+  // 2) Ultrasonic + red LEDs (all modes)
+  updateSensor();
+  updateHorn();
+
+  // 3) Run the selected mode
+  if (mode == MODE_AUTO) {
+    runAuto();
+  } else if (mode == MODE_BT) {
+    while (SerialBT.available() > 0) {
+      handleBluetooth((char)SerialBT.read());
+    }
+  } else {
+    while (SerialBT.available() > 0) SerialBT.read();   // ignore phone when OFF
+  }
+}
